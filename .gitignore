@@ -1,0 +1,17 @@
+.gradle/
+**/build/
+local.properties
+*.log
+*.bak
+*.jks
+*.keystore
+keystore.properties
+# Local backup of the public release signing keystore and credentials (never committed)
+release-signing/
+
+.kotlin/
+.idea/
+*.iml
+
+# Local APK staging
+/dist/

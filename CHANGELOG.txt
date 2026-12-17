@@ -1,0 +1,19 @@
+Food Log Public
+
+1.0.0 - 2026-12-17
+- First public, MIT-licensed edition (package se.farmfield.foodlog.public, versionCode 1).
+- One-off meal composer with descriptions and up to three camera/library photos.
+- ChatGPT estimates calories, carbs, protein, fat, sugar and fiber for the whole portion,
+  with an editable breakfast/lunch/dinner/snack breakdown card.
+- Nothing reaches Health Connect before approval; approved meals are written and read back to confirm.
+- Today view with daily total, newest entries and removal of Food Log entries.
+- Safe retries: journaled client record ID, full-field confirmation, conflict rejection for edited
+  retries and warnings before discarding a saved or unconfirmed draft.
+- App-scoped MealSession keeps estimates and saves alive across rotation and theme changes.
+- ScrollableEditText description field scrolls its own text on drag inside the page ScrollView.
+- ChatGPT single-card settings with encrypted tokens, model picker, thinking level and GPT 6.1 Luna
+  as the default model. Model catalog cached per session; 8,192 output tokens for estimates.
+- Photo remove buttons are disabled while busy; Estimate waits for photo imports; friendly photo errors.
+- Dark (default), light and system themes with matching dialogs and system-bar icons.
+- Purple fade adaptive icon with a white fork, plate and knife glyph.
+- 38 JUnit/Robolectric tests; CI and signed GitHub Release workflows.

@@ -1,0 +1,28 @@
+<resources>
+    <style name="FoodLogThemeDark" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#090A0C</item>
+        <item name="android:colorAccent">#E85B25</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+    <style name="FoodLogThemeLight" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F4F5F6</item>
+        <item name="android:colorAccent">#C94A18</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+    <style name="FoodLogDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#E85B25</item>
+        <item name="android:windowBackground">@drawable/dialog_background_dark</item>
+        <item name="android:textColorPrimary">#F4F5F7</item>
+        <item name="android:textColorSecondary">#A5A8AE</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="FoodLogDialogLight" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#C94A18</item>
+        <item name="android:windowBackground">@drawable/dialog_background_light</item>
+        <item name="android:textColorPrimary">#141719</item>
+        <item name="android:textColorSecondary">#566167</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

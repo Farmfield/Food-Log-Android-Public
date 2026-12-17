@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create (for example v1.0.1). Defaults to v<versionName>.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android platform 35 and build tools 35
+        run: |
+          SDKMANAGER=$(command -v sdkmanager || true)
+          if [ -z "$SDKMANAGER" ] && [ -n "$ANDROID_HOME" ]; then
+            SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1 || true)
+          fi
+          if [ -z "$SDKMANAGER" ]; then echo "sdkmanager not found"; exit 1; fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Decode release signing keystore and validate signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FOODLOG_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FOODLOG_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FOODLOG_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FOODLOG_KEY_PASSWORD }}
+          SIGNER_SHA256: ${{ secrets.FOODLOG_SIGNER_SHA256 }}
+        run: |
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD SIGNER_SHA256; do
+            if [ -z "${!name}" ]; then
+              echo "Missing repository secret $name; refusing to publish an unsigned or unverified release."
+              exit 1
+            fi
+          done
+          if ! [[ "$SIGNER_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "FOODLOG_SIGNER_SHA256 must be exactly 64 hexadecimal characters."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/foodlog-release.jks"
+          test -s "$RUNNER_TEMP/foodlog-release.jks"
+          echo "FOODLOG_KEYSTORE_PATH=$RUNNER_TEMP/foodlog-release.jks" >> "$GITHUB_ENV"
+
+      - name: Run unit tests and assemble signed release APK
+        env:
+          FOODLOG_KEYSTORE_PASSWORD: ${{ secrets.FOODLOG_KEYSTORE_PASSWORD }}
+          FOODLOG_KEY_ALIAS: ${{ secrets.FOODLOG_KEY_ALIAS }}
+          FOODLOG_KEY_PASSWORD: ${{ secrets.FOODLOG_KEY_PASSWORD }}
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease; then
+              exit 0
+            fi
+            echo "Gradle attempt $attempt failed; retrying in 20 seconds..."
+            sleep 20
+          done
+          exit 1
+
+      - name: Verify APK package, version, universal binary and expected release signer
+        id: verify
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.FOODLOG_SIGNER_SHA256 }}
+        run: |
+          set -o pipefail
+          pwsh -NoProfile -File tools/verify-apk.ps1 -Apk app/build/outputs/apk/release/app-release.apk -ExpectedSignerSha256 "$EXPECTED_SIGNER_SHA256" -RequireExpectedSigner | tee verify.json
+          VERSION=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Stage versioned APK and checksum
+        id: stage
+        run: |
+          VERSION="${{ steps.verify.outputs.version }}"
+          mkdir -p dist
+          APK="dist/food-log-public-${VERSION}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          sha256sum "$APK" > "${APK}.sha256"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${{ steps.verify.outputs.version }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Food Log Public ${{ steps.verify.outputs.version }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            ${{ steps.stage.outputs.apk }}
+            ${{ steps.stage.outputs.apk }}.sha256
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/foodlog-release.jks"
