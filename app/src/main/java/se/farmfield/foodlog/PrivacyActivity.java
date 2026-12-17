@@ -15,16 +15,16 @@ public final class PrivacyActivity extends Activity {
         super.onCreate(state);
         AppSettings.apply(this);
         LinearLayout page = Ui.screen(this);
-        Ui.header(this, page, "Privacy", "How Food Log Public handles your data.", this::finish, null);
+        Ui.header(this, page, "Privacy", "How Food Log handles your data.", this::finish, null);
 
         LinearLayout health = Ui.section(this, page, "Health Connect",
                 "Nutrition read and write permissions.");
-        Ui.text(this, health, "Food Log Public asks only for nutrition access.", 14, Ui.INK, true);
+        Ui.text(this, health, "Food Log asks only for nutrition access.", 14, Ui.INK, true);
         Ui.gap(this, health, 6);
         Ui.text(this, health,
                 "Read access shows today's nutrition records in the Today card and is used to read "
                         + "back and confirm a meal after you approve it. Write access adds one nutrition "
-                        + "record for the meal you approve. Food Log Public never edits or deletes records "
+                        + "record for the meal you approve. Food Log never edits or deletes records "
                         + "written by other apps; entries it wrote can be removed from Today or in Health "
                         + "Connect.",
                 13, Ui.MUTED, false);
@@ -62,7 +62,7 @@ public final class PrivacyActivity extends Activity {
         LinearLayout deletion = Ui.section(this, page, "Deleting data",
                 "Removing meals, drafts and the ChatGPT session.");
         Ui.text(this, deletion,
-                "Remove a meal written by Food Log Public with Remove on the Today card or in Health "
+                "Remove a meal written by Food Log with Remove on the Today card or in Health "
                         + "Connect; other apps keep their own copies. Discard an estimate to clear the "
                         + "local draft. Disconnect ChatGPT in Settings to delete the saved session and "
                         + "tokens from this phone. Uninstalling the app removes all local preferences, "

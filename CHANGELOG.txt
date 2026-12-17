@@ -1,4 +1,7 @@
-Food Log Public
+Food Log
+
+1.0.2 - 2026-12-17
+- The launcher and privacy screen now use Food Log. Existing installations update in place.
 
 1.0.1 - 2026-12-17
 - Verify uncertain Health Connect saves without writing. Retry missing meals explicitly using the original ID and time.
