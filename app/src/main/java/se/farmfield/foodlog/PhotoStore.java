@@ -7,6 +7,7 @@ import android.graphics.Matrix;
 import androidx.exifinterface.media.ExifInterface;
 import android.net.Uri;
 import android.util.Base64;
+import android.util.LruCache;
 
 import androidx.core.content.FileProvider;
 
@@ -20,6 +21,12 @@ final class PhotoStore {
     static final int MAX_PHOTOS = 3;
     private static final int MAX_DIMENSION = 1440;
     private static final int JPEG_QUALITY = 84;
+    private static final int PREVIEW_CACHE_BYTES = 6 * 1024 * 1024;
+    private static final LruCache<String, Bitmap> PREVIEW_CACHE = new LruCache<>(PREVIEW_CACHE_BYTES) {
+        @Override protected int sizeOf(String key, Bitmap value) {
+            return Math.max(1, value.getByteCount());
+        }
+    };
 
     private PhotoStore() {
     }
@@ -153,10 +160,36 @@ final class PhotoStore {
         return file.getAbsolutePath();
     }
 
-    static Bitmap preview(String path) {
+    /** Returns a cached thumbnail without any disk I/O, or null when it must be decoded. */
+    static Bitmap cachedPreview(String path) {
+        return path == null ? null : PREVIEW_CACHE.get(path);
+    }
+
+    /** Background thumbnail decode/load with a bounded in-memory cache. */
+    static Bitmap loadPreview(String path) {
+        if (path == null) return null;
+        Bitmap cached = PREVIEW_CACHE.get(path);
+        if (cached != null) return cached;
+        Bitmap decoded = decodePreview(path);
+        cachePreview(path, decoded);
+        return decoded;
+    }
+
+    static void cachePreview(String path, Bitmap bitmap) {
+        if (path != null && bitmap != null) PREVIEW_CACHE.put(path, bitmap);
+    }
+
+    static void evictPreview(String path) {
+        if (path != null) PREVIEW_CACHE.remove(path);
+    }
+
+    /** Decodes without touching the cache; callers cache only while the photo is still wanted. */
+    static Bitmap decodePreview(String path) {
+        if (path == null) return null;
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(path, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
         BitmapFactory.Options options = new BitmapFactory.Options();
         int sample = 1;
         while (Math.max(bounds.outWidth / (sample * 2), bounds.outHeight / (sample * 2)) >= 360) {
@@ -164,6 +197,11 @@ final class PhotoStore {
         }
         options.inSampleSize = sample;
         return BitmapFactory.decodeFile(path, options);
+    }
+
+    /** Kept for compatibility: now cached. Prefer cachedPreview/loadPreview off the main thread. */
+    static Bitmap preview(String path) {
+        return loadPreview(path);
     }
 
     static String dataUrl(String path) throws Exception {

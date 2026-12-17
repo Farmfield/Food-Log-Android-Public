@@ -8,13 +8,13 @@ Open-source Android app for logging **one-off meals** straight to Google Health 
 
 - **Package:** `se.farmfield.foodlog.public`
 - **App label:** Food Log Public
-- **Version:** 1.0.0 (versionCode 1)
+- **Version:** 1.0.1 (versionCode 2)
 - **Requires:** Android 14+ (API 34) with platform Health Connect
 - **Language:** Java with native Android views
 - **Shared UI:** `android-ui-shared/` (vendored from the Android Design Scheme)
 - **Binary:** universal pure-Java APK, no native libraries, no ABI splits, no Google Play services dependency
 
-Food Log Public is a separate edition with its own package id, so it can be installed alongside the private Food Log app. It keeps feature parity with the private 1.0.4 app.
+Food Log Public is a separate edition with its own package id, so it can be installed alongside the private Food Log app.
 
 ## Features
 
@@ -22,8 +22,8 @@ Food Log Public is a separate edition with its own package id, so it can be inst
 - **ChatGPT estimate:** send the description and photos to your own ChatGPT account and receive one nutrition estimate for the whole meal: name, portion, meal type, calories, carbs, protein, fat, sugar, fiber and brief assumptions. Estimates are JSON-validated before display.
 - **Review before writing:** the estimate opens as an editable breakdown card with AI-draft labeling. Change the meal type, edit any value, discard, or tap **Add to Health Connect**. Nothing is uploaded to Health Connect before you approve.
 - **Health Connect write and read-back:** the approved meal is written as a `NutritionRecord` and read back to confirm the name, meal type, calories, every nutrient and timestamp. The **Today** card shows the day's total and entries from Health Connect; entries written by Food Log Public can be removed there, while records from other apps must be managed in Health Connect.
-- **Safe retries and recovery:** each save is journaled by client record ID before writing. An unconfirmed save is never presented as discarded—the app warns that the meal may already be in Health Connect, keeps the recovery journal, and directs you to check Today. Edited retries are rejected rather than silently reusing older values; exact retries reuse the client record ID.
-- **Survives interruptions:** estimate and save operations run in an app-scoped session, so rotation, theme changes and temporary tab switches do not lose an in-flight request or its result. Activity recreation restores the composer text, attached photos and current draft.
+- **Safe retries and recovery:** each save is journaled by client record ID before writing. An unconfirmed save is never presented as discarded—the app warns that the meal may already be in Health Connect, keeps the recovery journal, and directs you to check Today. **Verify save** only reads Health Connect. If the record is missing, **Retry save** checks again and reuses the original ID and timestamp. Pending drafts are protected against edits and replacement.
+- **Survives interruptions:** estimate and save operations run in an app-scoped session, so rotation, theme changes and temporary tab switches do not lose an in-flight request or its result. Photo imports and ChatGPT settings operations also survive activity recreation. Saving an earlier estimate preserves newer composer input.
 - **Appearance:** dark, light and system themes, with dark as the designed default; dialogs and system-bar icons follow the palette.
 - **App icon:** purple top-left to bottom-right fade with a white fork, plate and knife glyph.
 
@@ -38,7 +38,7 @@ The ChatGPT card in **Settings** follows the Android Design Scheme single-card p
 
 **GPT 6.1 Luna (`gpt-6.1-luna`) is the default model.** Automatic prefers GPT 6.1 Luna, then another Luna model, then smaller models. An explicit unavailable choice is never switched silently; choose another model or Automatic in Settings. If the connected account does not offer 6.1 Luna, refresh the model list and choose a Luna model the account does offer, or Automatic.
 
-Sign-in uses OpenAI's experimental personal-project OAuth flow. Android keeps each app's session separate; tokens are encrypted with an Android Keystore AES-GCM key and never leave the device. No API key is embedded in the APK. Connect only when you tap **Estimate**; there is no background ChatGPT work. The model catalog is cached for the session after the first fetch, and estimates allow up to 8,192 output tokens with a clear message if the model stops at the output limit.
+Sign-in uses OpenAI's experimental personal-project OAuth flow. Android keeps each app's session separate; tokens are encrypted at rest with an Android Keystore AES-GCM key and used to authenticate requests to OpenAI. No API key is embedded in the APK. Sign-in, connection tests and model refreshes also contact OpenAI; there is no background ChatGPT work. The model catalog is cached for the session after the first fetch, and estimates allow up to 8,192 output tokens with a clear message if the model stops at the output limit.
 
 ## Install from GitHub Releases
 
@@ -122,7 +122,7 @@ tools/verify-apk.ps1                                     APK identity/version/un
 
 ## Testing
 
-`.\gradlew.bat :app:testDebugUnitTest` runs 38 JUnit and Robolectric tests covering estimate parsing and validation, model selection and response streaming, incomplete-response reasons, cancellation notification, ChatGPT settings card and folding, theme defaults and palette switching, draft handling and recreation, save-disabled states, late Health Connect callbacks, post-save composer clearing, scrollable description field, EXIF orientation transforms including transpose/transverse, journal state and pruning, and UI flows.
+`.\gradlew.bat :app:testDebugUnitTest` runs JUnit and Robolectric tests covering estimate parsing and validation, model selection and response streaming, incomplete-response reasons, cancellation notification, ChatGPT settings card and folding, theme defaults and palette switching, draft handling and recreation, save-disabled states, late Health Connect callbacks, post-save composer clearing, scrollable description field, EXIF orientation transforms including transpose/transverse, journal state and pruning, and UI flows.
 
 ### Manual test notes
 

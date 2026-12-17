@@ -1,5 +1,12 @@
 Food Log Public
 
+1.0.1 - 2026-12-17
+- Verify uncertain Health Connect saves without writing. Retry missing meals explicitly using the original ID and time.
+- Keep newer text, photos and pending imports when an older estimate is saved.
+- Preserve photo imports and ChatGPT settings operations across activity recreation.
+- Decode photo previews off the UI thread and cache thumbnails.
+- Open the privacy policy directly from Health Connect and exclude preferences from device transfers.
+
 1.0.0 - 2026-12-17
 - First public, MIT-licensed edition (package se.farmfield.foodlog.public, versionCode 1).
 - One-off meal composer with descriptions and up to three camera/library photos.

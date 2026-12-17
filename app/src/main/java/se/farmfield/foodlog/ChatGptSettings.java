@@ -22,18 +22,23 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 import se.farmfield.foodlog.chatgpt.ChatGptConnection;
+import se.farmfield.foodlog.chatgpt.ChatGptOperations;
 
 /**
  * The single-card ChatGPT pattern from the Android Design Scheme:
  * account, actions, model and thinking in one card, with long notes folded into Details.
+ * Operation state lives in the app-scoped {@link ChatGptOperations}; this controller
+ * only observes it while attached to a resumed activity.
  */
-final class ChatGptSettings {
+final class ChatGptSettings implements ChatGptOperations.Observer {
     final ChatGptConnection connection;
+    private final ChatGptOperations operations;
     private final Activity activity;
     private LinearLayout body;
-    private boolean busy, detailsOpen;
-    private int opSeq;
-    private String status = "Ready", error;
+    private boolean detailsOpen;
+    private LinearLayout pickerForm;
+    private AlertDialog pickerDialog;
+    private boolean observing;
     private static final String[] THINKING_LABELS = {"High", "Medium", "Low", "Model default"};
     private static final String[] THINKING_VALUES = {"high", "medium", "low", "default"};
     private static final String CREDENTIALS_NOTE =
@@ -51,8 +56,41 @@ final class ChatGptSettings {
     }
 
     ChatGptSettings(Activity activity, ChatGptConnection connection) {
+        this(activity, connection, new ChatGptOperations(ChatGptOperations.backend(connection)));
+    }
+
+    ChatGptSettings(Activity activity, ChatGptConnection connection, ChatGptOperations operations) {
         this.activity = activity;
         this.connection = connection;
+        this.operations = operations;
+    }
+
+    /** Attaches this activity's observer while the activity is resumed. */
+    void onResume() {
+        observing = true;
+        operations.addObserver(this);
+    }
+
+    /** Detaches the observer so a destroyed or paused activity stops receiving updates. */
+    void onPause() {
+        observing = false;
+        operations.removeObserver(this);
+        // Keep a visible picker attached across a temporary pause. Dismissal clears it.
+    }
+
+    @Override public void onChatGptOperationsChanged() {
+        if (!observing || activity.isDestroyed()) return;
+        render();
+        renderModelPicker(pickerForm, pickerDialog);
+    }
+
+    @Override public void openSignInUrl(String url) {
+        if (!observing || activity.isDestroyed()) return;
+        try {
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception failure) {
+            operations.signInPageFailed();
+        }
     }
 
     LinearLayout addTo(LinearLayout page) {
@@ -75,6 +113,7 @@ final class ChatGptSettings {
 
     private void renderConnection() {
         boolean signedIn = connection.hasSession();
+        boolean busy = operations.isBusy();
         LinearLayout statusRow = Ui.row(activity);
         body.addView(statusRow);
         Ui.dot(activity, statusRow, signedIn ? Ui.TEAL : Ui.AMBER);
@@ -97,36 +136,39 @@ final class ChatGptSettings {
             ProgressBar spinner = new ProgressBar(activity);
             progress.addView(spinner, new LinearLayout.LayoutParams(
                     Ui.dp(activity, 16), Ui.dp(activity, 16)));
-            TextView label = Ui.text(activity, progress, status, 12, Ui.MUTED, false);
+            TextView label = Ui.text(activity, progress, operations.status(), 12, Ui.MUTED, false);
             LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -2, 1);
             labelParams.leftMargin = Ui.dp(activity, 9);
             label.setLayoutParams(labelParams);
-            Ui.textButtonInline(activity, body, "Cancel", this::cancel);
+            Ui.textButtonInline(activity, body, "Cancel", operations::cancel);
             return;
         }
 
-        Ui.text(activity, body, status, 12, Ui.MUTED, false);
-        if (error != null) {
-            TextView errorLine = Ui.text(activity, body, error, 12, Ui.RED, false);
+        Ui.text(activity, body, operations.status(), 12, Ui.MUTED, false);
+        if (operations.error() != null) {
+            TextView errorLine = Ui.text(activity, body, operations.error(), 12, Ui.RED, false);
             errorLine.setPadding(0, Ui.dp(activity, 4), 0, 0);
         }
         if (signedIn) {
             Ui.gap(activity, body, 12);
             LinearLayout actions = Ui.row(activity);
             body.addView(actions);
-            Button test = Ui.outlined(activity, actions, "Test connection", () -> run(false));
-            Button disconnect = Ui.outlined(activity, actions, "Disconnect", this::disconnect);
+            Button test = Ui.outlined(activity, actions, "Test connection",
+                    () -> operations.start(ChatGptOperations.Kind.TEST));
+            Button disconnect = Ui.outlined(activity, actions, "Disconnect", operations::disconnect);
             LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(-2, -2);
             left.rightMargin = Ui.dp(activity, 8);
             test.setLayoutParams(left);
             disconnect.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
         } else {
-            Button connect = Ui.primary(activity, body, "Connect ChatGPT", () -> run(true));
+            Button connect = Ui.primary(activity, body, "Connect ChatGPT",
+                    () -> operations.start(ChatGptOperations.Kind.SIGN_IN));
             connect.setTextSize(14);
         }
     }
 
     private void renderModel() {
+        boolean busy = operations.isBusy();
         Ui.rule(activity, body, 14);
         Ui.label(activity, body, "Model");
         Ui.gap(activity, body, 6);
@@ -145,7 +187,7 @@ final class ChatGptSettings {
         LinearLayout refreshRow = Ui.row(activity);
         body.addView(refreshRow);
         Button refresh = Ui.iconTextButton(activity, refreshRow, R.drawable.ui_refresh,
-                "Refresh model list", () -> refreshModels(null, null));
+                "Refresh model list", this::refreshModels);
         refresh.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         refresh.setEnabled(connection.hasSession() && !busy);
         TextView count = Ui.text(activity, refreshRow, connection.getAvailableModels().isEmpty()
@@ -163,13 +205,16 @@ final class ChatGptSettings {
     }
 
     private void renderThinking() {
+        boolean busy = operations.isBusy();
         Ui.rule(activity, body, 14);
         Ui.label(activity, body, "Thinking level");
         Ui.gap(activity, body, 6);
-        Ui.chips(activity, body, THINKING_LABELS, thinkingIndex(), index -> {
-            connection.setPreferredReasoning(THINKING_VALUES[index]);
-            render();
-        }, 16);
+        se.farmfield.healthui.SharedUi.ChipRow chips = Ui.chips(activity, body, THINKING_LABELS,
+                thinkingIndex(), index -> {
+                    connection.setPreferredReasoning(THINKING_VALUES[index]);
+                    render();
+                }, 16);
+        chips.setEnabled(!busy);
         Ui.gap(activity, body, 8);
         Ui.text(activity, body,
                 "High, Medium and Low are sent as reasoning.effort to models that support "
@@ -264,22 +309,33 @@ final class ChatGptSettings {
     }
 
     private void showModelPicker() {
+        if (operations.isBusy()) return;
         LinearLayout form = Ui.column(activity);
         form.setPadding(Ui.dp(activity, 20), 0, Ui.dp(activity, 20), Ui.dp(activity, 12));
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(form);
         AlertDialog dialog = Ui.dialog(activity)
                 .setTitle("ChatGPT model").setView(scroll).setPositiveButton("Close", null).create();
+        dialog.setOnDismissListener(d -> {
+            if (pickerDialog == d) {
+                pickerDialog = null;
+                pickerForm = null;
+            }
+        });
+        pickerForm = form;
+        pickerDialog = dialog;
         dialog.show();
         Ui.styleDialog(dialog);
         renderModelPicker(form, dialog);
-        if (connection.hasSession() && connection.getAvailableModels().isEmpty()) {
-            refreshModels(form, dialog);
+        if (connection.hasSession() && connection.getAvailableModels().isEmpty()
+                && !operations.isBusy()) {
+            refreshModels();
         }
     }
 
     private void renderModelPicker(LinearLayout form, AlertDialog dialog) {
         if (form == null || dialog == null || !dialog.isShowing() || activity.isDestroyed()) return;
+        boolean busy = operations.isBusy();
         form.removeAllViews();
         Ui.text(activity, form,
                 "Automatic prefers GPT 6.1 Luna, then a smaller model. The list comes from your "
@@ -317,22 +373,21 @@ final class ChatGptSettings {
             label.setEllipsize(TextUtils.TruncateAt.END);
             if (selected) Ui.text(activity, row, "\u2713", 18, Ui.ORANGE, true);
             row.setContentDescription(name + (selected ? ", selected" : ""));
+            row.setAlpha(busy ? 0.38f : 1f);
             row.setClickable(true);
             rows.addView(row);
             row.setOnClickListener(v -> {
-                if (busy) return;
+                if (operations.isBusy()) return;
                 connection.setPreferredModel(slug);
-                error = null;
-                status = "Model saved: " + selectedModel() + ".";
                 dialog.dismiss();
-                render();
+                operations.note("Model saved: " + selectedModel() + ".");
             });
         }
         Ui.gap(activity, form, 10);
         if (busy) {
             Ui.text(activity, form, "Fetching the model list\u2026", 12, Ui.MUTED, false);
-        } else if (error != null) {
-            Ui.text(activity, form, error, 12, Ui.RED, false);
+        } else if (operations.error() != null) {
+            Ui.text(activity, form, operations.error(), 12, Ui.RED, false);
         } else if (connection.getAvailableModels().isEmpty()) {
             Ui.text(activity, form,
                     "No model list loaded yet. Refresh to fetch the models available to this account.",
@@ -342,94 +397,12 @@ final class ChatGptSettings {
                     + " is unavailable. Choose another model or Automatic.", 12, Ui.AMBER, false);
         }
         Button refresh = Ui.iconTextButton(activity, form, R.drawable.ui_refresh,
-                "Refresh list", () -> refreshModels(form, dialog));
+                "Refresh list", this::refreshModels);
         refresh.setEnabled(connection.hasSession() && !busy);
     }
 
-    private void refreshModels(LinearLayout form, AlertDialog dialog) {
-        if (busy || !connection.hasSession()) return;
-        final int seq = ++opSeq;
-        busy = true;
-        error = null;
-        status = "Fetching available models\u2026";
-        render();
-        renderModelPicker(form, dialog);
-        connection.listModels(new ChatGptConnection.Listener() {
-            public void openBrowser(String url) { }
-            public void complete(boolean success, String result) {
-                if (seq != opSeq || !busy) return;
-                busy = false;
-                if (success) {
-                    error = null;
-                    status = "Model list updated.";
-                } else {
-                    error = result;
-                    status = "Ready";
-                }
-                render();
-                renderModelPicker(form, dialog);
-            }
-        });
-    }
-
-    private void run(boolean signIn) {
-        if (busy) return;
-        final int seq = ++opSeq;
-        busy = true;
-        error = null;
-        status = signIn ? "Opening ChatGPT sign-in\u2026" : "Testing ChatGPT\u2026";
-        render();
-        ChatGptConnection.Listener listener = new ChatGptConnection.Listener() {
-            public void openBrowser(String url) {
-                if (seq != opSeq || !busy) return;
-                try {
-                    activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                } catch (Exception failure) {
-                    connection.cancelOperation();
-                    busy = false;
-                    error = "Could not open the sign-in page.";
-                    status = "Ready";
-                    render();
-                }
-            }
-            public void complete(boolean success, String result) {
-                if (seq != opSeq || !busy) return;
-                busy = false;
-                if (success) {
-                    error = null;
-                    status = firstLine(result, "Ready");
-                } else {
-                    error = result;
-                    status = "Ready";
-                }
-                render();
-            }
-        };
-        if (signIn) connection.signIn(listener); else connection.test(listener);
-    }
-
-    private void cancel() {
-        opSeq++;
-        connection.cancelOperation();
-        busy = false;
-        error = null;
-        status = "Cancelled";
-        render();
-    }
-
-    private void disconnect() {
-        opSeq++;
-        connection.disconnect();
-        busy = false;
-        error = null;
-        status = "ChatGPT session removed from this device.";
-        render();
-    }
-
-    private static String firstLine(String value, String fallback) {
-        if (value == null) return fallback;
-        int newline = value.indexOf('\n');
-        String line = (newline < 0 ? value : value.substring(0, newline)).trim();
-        return line.isEmpty() ? fallback : line;
+    private void refreshModels() {
+        if (!connection.hasSession()) return;
+        operations.start(ChatGptOperations.Kind.REFRESH_MODELS);
     }
 }

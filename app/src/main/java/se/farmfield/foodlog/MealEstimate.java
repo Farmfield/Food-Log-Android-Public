@@ -1,9 +1,12 @@
 package se.farmfield.foodlog;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -21,6 +24,10 @@ final class MealEstimate {
     double kcal;
     Double carbs, protein, fat, sugar, fiber;
     String assumptions = "";
+    // Immutable snapshot of the composer input this estimate was generated for.
+    String sourceDescription = "";
+    List<String> sourcePhotos = List.of();
+    boolean hasSource;
 
     MealEstimate(String id, String name, String portion, int mealType, double kcal,
                  Double carbs, Double protein, Double fat, Double sugar, Double fiber, String assumptions) {
@@ -40,8 +47,27 @@ final class MealEstimate {
 
     /** Independent copy for a save operation; the UI may keep editing the original draft. */
     MealEstimate snapshot() {
-        return new MealEstimate(id, name, portion, mealType, kcal,
+        MealEstimate copy = new MealEstimate(id, name, portion, mealType, kcal,
                 carbs, protein, fat, sugar, fiber, assumptions);
+        copy.sourceDescription = sourceDescription;
+        copy.sourcePhotos = sourcePhotos;
+        copy.hasSource = hasSource;
+        return copy;
+    }
+
+    /** Records the composer description and photos this estimate was generated for. */
+    void attachSource(String description, List<String> photos) {
+        sourceDescription = description == null ? "" : description.trim();
+        sourcePhotos = photos == null ? List.of() : List.copyOf(photos);
+        hasSource = true;
+    }
+
+    /** True when the composer still contains the same description and attached photo paths. */
+    boolean sourceMatches(String description, List<String> photos) {
+        if (!hasSource) return false;
+        String current = description == null ? "" : description.trim();
+        List<String> currentPhotos = photos == null ? List.of() : photos;
+        return sourceDescription.equals(current) && sourcePhotos.equals(currentPhotos);
     }
 
     void validate() {
@@ -124,7 +150,7 @@ final class MealEstimate {
     }
 
     JSONObject toJson() throws JSONException {
-        return new JSONObject().put("id", id).put("name", name).put("portion", portion)
+        JSONObject json = new JSONObject().put("id", id).put("name", name).put("portion", portion)
                 .put("mealType", mealType).put("kcal", kcal)
                 .put("carbs", carbs == null ? JSONObject.NULL : carbs)
                 .put("protein", protein == null ? JSONObject.NULL : protein)
@@ -132,6 +158,12 @@ final class MealEstimate {
                 .put("sugar", sugar == null ? JSONObject.NULL : sugar)
                 .put("fiber", fiber == null ? JSONObject.NULL : fiber)
                 .put("assumptions", assumptions);
+        if (hasSource) {
+            JSONArray photosJson = new JSONArray();
+            for (String path : sourcePhotos) photosJson.put(path);
+            json.put("sourceDescription", sourceDescription).put("sourcePhotos", photosJson);
+        }
+        return json;
     }
 
     /** Identity of the values that are actually written to a Health Connect nutrition record. */
@@ -147,10 +179,22 @@ final class MealEstimate {
     }
 
     static MealEstimate fromJson(JSONObject json) throws JSONException {
-        return new MealEstimate(json.optString("id", null), json.getString("name"), json.getString("portion"),
+        MealEstimate estimate = new MealEstimate(json.optString("id", null), json.getString("name"), json.getString("portion"),
                 json.getInt("mealType"), json.getDouble("kcal"),
                 nullable(json, "carbs"), nullable(json, "protein"), nullable(json, "fat"),
                 nullable(json, "sugar"), nullable(json, "fiber"), json.optString("assumptions", ""));
+        JSONArray photos = json.optJSONArray("sourcePhotos");
+        if (json.has("sourceDescription") && photos != null) {
+            List<String> paths = new ArrayList<>();
+            for (int i = 0; i < photos.length(); i++) {
+                String path = photos.optString(i, "");
+                if (!path.isEmpty()) paths.add(path);
+            }
+            estimate.sourceDescription = json.optString("sourceDescription", "");
+            estimate.sourcePhotos = List.copyOf(paths);
+            estimate.hasSource = true;
+        }
+        return estimate;
     }
 
     private static Double nullable(JSONObject json, String key) {

@@ -82,6 +82,10 @@ final class Ui {
         return SharedUi.row(activity);
     }
 
+    static LinearLayout screen(Activity activity) {
+        return SharedUi.screen(activity);
+    }
+
     static LinearLayout screen(Activity activity, String[] labels, int[] icons,
                                int selected, java.util.function.IntConsumer onSelect) {
         return SharedUi.screen(activity, labels, icons, selected, onSelect);

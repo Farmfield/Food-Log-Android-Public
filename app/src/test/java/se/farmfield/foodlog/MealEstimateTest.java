@@ -3,6 +3,8 @@ package se.farmfield.foodlog;
 import org.json.JSONObject;
 import org.junit.Test;
 
+import java.util.List;
+
 import static org.junit.Assert.*;
 
 public class MealEstimateTest {
@@ -89,6 +91,45 @@ public class MealEstimateTest {
         assertEquals(first.mealType, second.mealType);
         assertEquals(first.carbs, second.carbs);
         assertNull(second.fiber);
+    }
+
+    @Test public void sourceSnapshotMatchesComposerInputAndSurvivesJsonAndSnapshot() throws Exception {
+        MealEstimate meal = MealEstimate.fromModel(draft().toString(), 0);
+        assertFalse(meal.hasSource);
+        assertFalse("A legacy estimate has no association with the composer",
+                meal.sourceMatches("2 eggs and toast", List.of()));
+        assertEquals("", meal.sourceDescription);
+        assertTrue(meal.sourcePhotos.isEmpty());
+
+        meal.attachSource("  2 eggs and toast  ", List.of("/cache/a.jpg", "/cache/b.jpg"));
+        assertTrue(meal.hasSource);
+        assertTrue(meal.sourceMatches("2 eggs and toast", List.of("/cache/a.jpg", "/cache/b.jpg")));
+        assertFalse(meal.sourceMatches("2 eggs and toast and bacon", List.of("/cache/a.jpg", "/cache/b.jpg")));
+        assertFalse(meal.sourceMatches("2 eggs and toast", List.of("/cache/a.jpg")));
+        assertFalse(meal.sourceMatches("2 eggs and toast", List.of("/cache/a.jpg", "/cache/c.jpg")));
+        assertFalse(meal.sourceMatches("2 eggs and toast", List.of("/cache/b.jpg", "/cache/a.jpg")));
+
+        MealEstimate roundTrip = MealEstimate.fromJson(meal.toJson());
+        assertTrue(roundTrip.hasSource);
+        assertEquals("2 eggs and toast", roundTrip.sourceDescription);
+        assertEquals(List.of("/cache/a.jpg", "/cache/b.jpg"), roundTrip.sourcePhotos);
+        assertTrue(roundTrip.sourceMatches("2 eggs and toast", List.of("/cache/a.jpg", "/cache/b.jpg")));
+
+        MealEstimate snapshot = meal.snapshot();
+        meal.sourceDescription = "changed later";
+        assertEquals("2 eggs and toast", snapshot.sourceDescription);
+        assertTrue(snapshot.sourceMatches("2 eggs and toast", List.of("/cache/a.jpg", "/cache/b.jpg")));
+    }
+
+    @Test public void legacyJsonWithoutSourceStaysLegacyAndNeverMatchesComposer() throws Exception {
+        MealEstimate legacy = MealEstimate.fromJson(new JSONObject()
+                .put("id", "legacy-id").put("name", "Soup").put("portion", "1 bowl")
+                .put("mealType", 1).put("kcal", 300));
+        assertFalse(legacy.hasSource);
+        assertFalse(legacy.sourceMatches("", List.of()));
+        assertFalse(legacy.sourceMatches("Soup", List.of()));
+        assertFalse(legacy.toJson().has("sourceDescription"));
+        assertFalse(legacy.toJson().has("sourcePhotos"));
     }
 
     @Test public void snapshotIsIndependentOfLaterUiEdits() throws Exception {

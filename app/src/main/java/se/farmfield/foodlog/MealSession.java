@@ -31,11 +31,12 @@ final class MealSession {
     static final class SaveOutcome {
         final MealEstimate meal;
         final NutritionStore.SaveResult result;
-        final String error;
-        SaveOutcome(MealEstimate meal, NutritionStore.SaveResult result, String error) {
-            this.meal = meal; this.result = result; this.error = error;
+        /** True for a silent startup reconciliation check that must never insert. */
+        final boolean auto;
+        SaveOutcome(MealEstimate meal, NutritionStore.SaveResult result, boolean auto) {
+            this.meal = meal; this.result = result; this.auto = auto;
         }
-        boolean success() { return error == null; }
+        boolean success() { return result.confirmed(); }
     }
 
     private final ChatGptConnection connection;
@@ -47,6 +48,8 @@ final class MealSession {
 
     private int estimateSeq;
     private int estimateFallback;
+    private String estimateDescription = "";
+    private List<String> estimatePhotos = List.of();
     private boolean generating;
     private MealEstimate pendingEstimate;
     private String pendingEstimateError;
@@ -82,12 +85,14 @@ final class MealSession {
         if (generating || saving) return false;
         final int seq = ++estimateSeq;
         estimateFallback = fallbackMealType;
+        estimateDescription = description == null ? "" : description.trim();
+        estimatePhotos = photos == null ? List.of() : List.copyOf(photos);
         generating = true;
         pendingEstimate = null;
         pendingEstimateError = null;
         hasPendingEstimateOutcome = false;
-        final String prompt = EstimatePrompt.build(description, fallbackMealType);
-        final List<String> attached = photos == null ? List.of() : List.copyOf(photos);
+        final String prompt = EstimatePrompt.build(estimateDescription, fallbackMealType);
+        final List<String> attached = estimatePhotos;
         notifyListeners();
         io.execute(() -> {
             List<String> dataUrls = new ArrayList<>();
@@ -117,7 +122,9 @@ final class MealSession {
         generating = false;
         if (success) {
             try {
-                pendingEstimate = MealEstimate.fromModel(raw, estimateFallback);
+                MealEstimate parsed = MealEstimate.fromModel(raw, estimateFallback);
+                parsed.attachSource(estimateDescription, estimatePhotos);
+                pendingEstimate = parsed;
                 pendingEstimateError = null;
             } catch (Exception invalid) {
                 pendingEstimate = null;
@@ -152,26 +159,34 @@ final class MealSession {
 
     /** Starts a save with an immutable snapshot. Returns false when busy or generating. */
     boolean startSave(MealEstimate meal) {
+        return startSaveWork(meal, false, false);
+    }
+
+    /** Verifies the existing record without inserting. Used for reconciliation after restart. */
+    boolean startVerify(MealEstimate meal, boolean auto) {
+        return startSaveWork(meal, true, auto);
+    }
+
+    private boolean startSaveWork(MealEstimate meal, boolean verifyOnly, boolean auto) {
         if (saving || generating || meal == null) return false;
         final MealEstimate snapshot = meal.snapshot();
         saving = true;
         notifyListeners();
         saves.execute(() -> {
-            SaveOutcome outcome;
+            NutritionStore.SaveResult result;
             try {
-                NutritionStore.SaveResult result = store.insert(snapshot);
-                outcome = new SaveOutcome(snapshot, result, null);
+                result = verifyOnly ? store.verify(snapshot) : store.insert(snapshot);
             } catch (Exception error) {
                 String message = error.getMessage();
                 if (message == null || message.isBlank()) {
                     message = "Could not add the meal to Health Connect. Try again.";
                 }
-                outcome = new SaveOutcome(snapshot, null, message);
+                result = new NutritionStore.SaveResult(NutritionStore.SaveStatus.FAILED, "", 0, message);
             }
-            final SaveOutcome finalOutcome = outcome;
+            final NutritionStore.SaveResult finalResult = result;
             main.post(() -> {
                 saving = false;
-                pendingSave = finalOutcome;
+                pendingSave = new SaveOutcome(snapshot, finalResult, auto);
                 notifyListeners();
             });
         });

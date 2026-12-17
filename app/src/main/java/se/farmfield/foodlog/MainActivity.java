@@ -74,8 +74,12 @@ public final class MainActivity extends Activity {
     private boolean loadingDay, dayReloadRequested, visible;
     private boolean permissionRead, permissionWrite;
     private boolean openChatGptOnSettings;
-    private int pendingPhotoImports;
+    private int composerRevision;
+    private boolean estimateOutdatedShown;
+    private String retryEstimateId = "";
+    private String reconciledEstimateId = "";
     private final MealSession.Listener sessionListener = this::syncSession;
+    private final PhotoImports.Listener photoListener = this::syncPhotoImports;
 
     private LinearLayout permissionSlot, estimateSlot, savedSlot, todayEntries;
     private TextView todayTotal, todayStatus, composerFeedback, photoHint, todayCount;
@@ -94,10 +98,11 @@ public final class MainActivity extends Activity {
         app = (FoodLogApp) getApplication();
         store = app.store();
         session = app.session();
-        chatGpt = new ChatGptSettings(this, app.chatGpt());
+        chatGpt = new ChatGptSettings(this, app.chatGpt(), app.chatGptOperations());
         PhotoStore.cleanup(this);
         if (state != null) {
             currentTab = Math.max(0, Math.min(1, state.getInt("tab", 0)));
+            composerRevision = Math.max(0, state.getInt("composerRevision", 0));
             mealDescription = state.getString("description", "");
             capturePath = state.getString("capturePath", "");
             ArrayList<String> savedPhotos = state.getStringArrayList("photos");
@@ -122,6 +127,7 @@ public final class MainActivity extends Activity {
         }
         permissionRead = store.allowed(NutritionStore.READ);
         permissionWrite = store.allowed(NutritionStore.WRITE);
+        app.photoImports().setRevision(composerRevision);
         showTab(currentTab);
     }
 
@@ -183,7 +189,9 @@ public final class MainActivity extends Activity {
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 mealDescription = s.toString();
             }
-            public void afterTextChanged(Editable s) { }
+            public void afterTextChanged(Editable s) {
+                refreshEstimateOutdatedNote();
+            }
         });
 
         Ui.gap(this, card, 14);
@@ -274,8 +282,6 @@ public final class MainActivity extends Activity {
             row.addView(thumbBox, boxParams);
 
             ImageView thumb = new ImageView(this);
-            Bitmap bitmap = PhotoStore.preview(path);
-            thumb.setImageBitmap(bitmap);
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
             thumb.setContentDescription("Attached meal photo " + (i + 1));
             thumb.setBackground(Ui.rounded(this, Ui.CARD_TOP, 12));
@@ -285,6 +291,13 @@ public final class MainActivity extends Activity {
                     outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), Ui.dp(MainActivity.this, 12));
                 }
             });
+            thumb.setTag(path);
+            Bitmap cached = PhotoStore.cachedPreview(path);
+            if (cached != null) {
+                thumb.setImageBitmap(cached);
+            } else {
+                decodeThumbnail(thumb, path);
+            }
             thumbBox.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
 
             FrameLayout remove = new FrameLayout(this);
@@ -316,14 +329,41 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Decodes a thumbnail off the main thread and applies it only while the view still represents that photo. */
+    private void decodeThumbnail(ImageView target, String path) {
+        app.thumbnails().execute(() -> {
+            Bitmap cached = PhotoStore.cachedPreview(path);
+            final Bitmap bitmap = cached != null ? cached : PhotoStore.decodePreview(path);
+            runOnUiThread(() -> {
+                if (isDestroyed() || bitmap == null) return;
+                if (!path.equals(target.getTag()) || !photos.contains(path)) return;
+                PhotoStore.cachePreview(path, bitmap);
+                if (target.getParent() == null) return;
+                target.setImageBitmap(bitmap);
+            });
+        });
+    }
+
     private boolean generating() { return session != null && session.isGenerating(); }
     private boolean saving() { return session != null && session.isSaving(); }
+
+    private String currentDescription() {
+        String value = descriptionInput == null ? mealDescription : descriptionInput.getText().toString();
+        return value == null ? "" : value.trim();
+    }
+
+    /** Re-renders the estimate card when the composer starts/stops differing from the estimate's source input. */
+    private void refreshEstimateOutdatedNote() {
+        boolean outdated = estimate != null && estimate.hasSource
+                && !estimate.sourceMatches(currentDescription(), photos);
+        if (outdated != estimateOutdatedShown) renderEstimateSlot();
+    }
 
     private void applyComposerBusy() {
         boolean generating = generating();
         boolean saving = saving();
         boolean controlsBusy = generating || saving;
-        boolean preparing = pendingPhotoImports > 0;
+        boolean preparing = app.photoImports().pendingCount() > 0;
         if (estimateButton != null) {
             estimateButton.setEnabled(!controlsBusy && !preparing);
             estimateButton.setAlpha(controlsBusy || preparing ? 0.38f : 1f);
@@ -370,6 +410,7 @@ public final class MainActivity extends Activity {
         }
         photos.add(path);
         renderPhotos();
+        refreshEstimateOutdatedNote();
         setFeedback("Photo attached.", Ui.MUTED);
     }
 
@@ -377,9 +418,11 @@ public final class MainActivity extends Activity {
         if (generating() || saving()) return;
         if (index < 0 || index >= photos.size()) return;
         String path = photos.remove(index);
+        PhotoStore.evictPreview(path);
         //noinspection ResultOfMethodCallIgnored
         new File(path).delete();
         renderPhotos();
+        refreshEstimateOutdatedNote();
         setFeedback("Photo removed.", Ui.MUTED);
     }
 
@@ -387,10 +430,14 @@ public final class MainActivity extends Activity {
         mealDescription = "";
         if (descriptionInput != null) descriptionInput.setText("");
         for (String path : photos) {
+            PhotoStore.evictPreview(path);
             //noinspection ResultOfMethodCallIgnored
             new File(path).delete();
         }
         photos.clear();
+        composerRevision++;
+        app.photoImports().setRevision(composerRevision);
+        app.photoImports().discardQueuedResults();
         renderPhotos();
     }
 
@@ -432,7 +479,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean canAddPhoto() {
-        if (photos.size() < PhotoStore.MAX_PHOTOS) return true;
+        if (app.photoImports().canAccept(photos.size())) return true;
         setFeedback("You can attach up to " + PhotoStore.MAX_PHOTOS + " photos.", Ui.AMBER);
         return false;
     }
@@ -458,97 +505,34 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void beginPhotoImport() {
-        pendingPhotoImports++;
-        applyComposerBusy();
-    }
-
-    private void endPhotoImport() {
-        pendingPhotoImports = Math.max(0, pendingPhotoImports - 1);
-        applyComposerBusy();
-    }
-
-    private static String photoMessage(Exception error) {
-        if (error instanceof IllegalArgumentException && error.getMessage() != null
-                && !error.getMessage().isBlank()) {
-            return error.getMessage();
-        }
-        return "That photo could not be read. Try another photo.";
-    }
-
     private void processCameraFile(File file) {
         setFeedback("Preparing photo\u2026", Ui.MUTED);
-        beginPhotoImport();
-        app.io().execute(() -> {
-            try {
-                String path = PhotoStore.importCameraFile(MainActivity.this, file);
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        new File(path).delete();
-                        return;
-                    }
-                    endPhotoImport();
-                    addPhoto(path);
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    endPhotoImport();
-                    setFeedback(photoMessage(error), Ui.RED);
-                });
-            }
-        });
+        app.photoImports().start(composerRevision, () -> PhotoStore.importCameraFile(app, file));
     }
 
     private void processCameraThumbnail(Bitmap thumbnail) {
         setFeedback("Preparing photo\u2026", Ui.MUTED);
-        beginPhotoImport();
-        app.io().execute(() -> {
-            try {
-                String path = PhotoStore.importBitmap(MainActivity.this, thumbnail);
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        new File(path).delete();
-                        return;
-                    }
-                    endPhotoImport();
-                    addPhoto(path);
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    endPhotoImport();
-                    setFeedback(photoMessage(error), Ui.RED);
-                });
-            }
-        });
+        app.photoImports().start(composerRevision, () -> PhotoStore.importBitmap(app, thumbnail));
     }
 
     private void processLibraryUri(Uri uri) {
         setFeedback("Preparing photo\u2026", Ui.MUTED);
-        beginPhotoImport();
-        app.io().execute(() -> {
-            try {
-                String path = PhotoStore.importUri(MainActivity.this, uri);
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        new File(path).delete();
-                        return;
-                    }
-                    endPhotoImport();
-                    addPhoto(path);
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    endPhotoImport();
-                    setFeedback(photoMessage(error), Ui.RED);
-                });
+        app.photoImports().start(composerRevision, () -> PhotoStore.importUri(app, uri));
+    }
+
+    /** Delivers completed imports from the app-scoped queue to this activity. */
+    private void syncPhotoImports() {
+        if (isDestroyed()) return;
+        PhotoImports imports = app.photoImports();
+        PhotoImports.Result result;
+        while ((result = imports.takeResult()) != null) {
+            if (result.error != null) {
+                setFeedback(result.error, Ui.RED);
+            } else if (result.path != null) {
+                addPhoto(result.path);
             }
-        });
+        }
+        applyComposerBusy();
     }
 
     private void estimateMeal() {
@@ -557,10 +541,86 @@ public final class MainActivity extends Activity {
             return;
         }
         if (generating()) return;
-        if (pendingPhotoImports > 0) {
+        if (app.photoImports().pendingCount() > 0) {
             setFeedback("Wait for the photo to finish preparing.", Ui.AMBER);
             return;
         }
+        String description = currentDescription();
+        mealDescription = description;
+        if (description.isEmpty() && photos.isEmpty()) {
+            setFeedback("Describe the meal or attach a photo first.", Ui.AMBER);
+            return;
+        }
+        if (description.length() > MAX_DESCRIPTION_CHARS) {
+            setFeedback("Keep the meal description under " + MAX_DESCRIPTION_CHARS + " characters.", Ui.AMBER);
+            return;
+        }
+        if (estimate != null) {
+            String state = store.journalState(estimate.id);
+            if (!"none".equals(state)) {
+                showUnresolvedBeforeEstimate(state);
+                return;
+            }
+            confirmReplaceDraft(description);
+            return;
+        }
+        continueEstimate(description);
+    }
+
+    /** Package-private for regression tests: journal state that blocks replacing the current draft. */
+    String estimateJournalState() {
+        return estimate == null ? "none" : store.journalState(estimate.id);
+    }
+
+    private void confirmReplaceDraft(String description) {
+        AlertDialog dialog = Ui.dialog(this)
+                .setTitle("Replace current estimate?")
+                .setMessage("A reviewed estimate is still on screen. A new estimate will replace it "
+                        + "and any edited values will be lost.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Replace", (d, w) -> continueEstimate(description))
+                .create();
+        dialog.show();
+        Ui.styleDialog(dialog);
+    }
+
+    private void showUnresolvedBeforeEstimate(String state) {
+        String title;
+        String message;
+        if ("saved".equals(state)) {
+            title = "Already in Health Connect";
+            message = "This estimate is already saved in Health Connect. Discard this draft or check "
+                    + "Today before estimating another meal.";
+        } else if ("conflict".equals(state)) {
+            title = "Save needs attention";
+            message = "Health Connect contains a different record for this estimate. Check Health "
+                    + "Connect or Today and discard this draft before estimating another meal.";
+        } else {
+            title = "Save not confirmed";
+            message = "The save for this estimate could not be confirmed. The meal may already be in "
+                    + "Health Connect. Verify or discard this draft before estimating another meal.";
+        }
+        AlertDialog.Builder builder = Ui.dialog(this).setTitle(title).setMessage(message)
+                .setNegativeButton("Cancel", null);
+        if ("pending".equals(state)) {
+            builder.setNeutralButton("Check Today", (d, w) -> {
+                refreshDay();
+                scrollTo(todayStatus);
+            });
+            builder.setPositiveButton("Verify save", (d, w) -> saveEstimate());
+        } else {
+            builder.setNeutralButton("Open Health Connect", (d, w) -> openHealthConnect());
+            builder.setPositiveButton("Check Today", (d, w) -> {
+                refreshDay();
+                scrollTo(todayStatus);
+            });
+        }
+        AlertDialog dialog = builder.create();
+        dialog.show();
+        Ui.styleDialog(dialog);
+    }
+
+    private void continueEstimate(String description) {
         if (!chatGpt.connection.hasSession()) {
             AlertDialog connect = Ui.dialog(this)
                     .setTitle("Connect ChatGPT")
@@ -575,16 +635,6 @@ public final class MainActivity extends Activity {
             Ui.styleDialog(connect);
             return;
         }
-        String description = descriptionInput == null ? mealDescription : descriptionInput.getText().toString().trim();
-        mealDescription = description;
-        if (description.isEmpty() && photos.isEmpty()) {
-            setFeedback("Describe the meal or attach a photo first.", Ui.AMBER);
-            return;
-        }
-        if (description.length() > MAX_DESCRIPTION_CHARS) {
-            setFeedback("Keep the meal description under " + MAX_DESCRIPTION_CHARS + " characters.", Ui.AMBER);
-            return;
-        }
         int mealType = MealEstimate.mealTypeForHour(LocalTime.now().getHour());
         if (!session.startEstimate(description, mealType, new ArrayList<>(photos))) return;
         setFeedback(photos.isEmpty() ? "Asking ChatGPT for an estimate\u2026" : "Preparing photos and asking ChatGPT\u2026",
@@ -597,60 +647,97 @@ public final class MainActivity extends Activity {
     private void syncSession() {
         if (isDestroyed() || session == null) return;
         MealSession.EstimateOutcome estimateOutcome = session.takeEstimateOutcome();
-        if (estimateOutcome != null) {
-            applyComposerBusy();
-            renderEstimateSlot();
-            if (estimateOutcome.error != null) {
-                setFeedback(estimateOutcome.error, Ui.RED);
-            } else if (estimateOutcome.estimate != null) {
-                estimate = estimateOutcome.estimate;
-                persistEstimate();
-                renderEstimateSlot();
-                setFeedback("Estimate ready. Check it before adding to Health Connect.", Ui.TEAL);
-                scrollTo(estimateSlot);
-            }
-        }
+        if (estimateOutcome != null) handleEstimateOutcome(estimateOutcome);
         MealSession.SaveOutcome saveOutcome = session.takeSaveOutcome();
-        if (saveOutcome != null) {
-            applyComposerBusy();
-            if (!saveOutcome.success()) {
-                renderEstimateSlot();
-                setFeedback(saveOutcome.error, Ui.RED);
-                Toast.makeText(this, saveOutcome.error, Toast.LENGTH_LONG).show();
-            } else {
-                boolean confirmed = saveOutcome.result.confirmed;
-                setFeedback(confirmed
-                                ? "Saved to Health Connect."
-                                : "Meal saved to Health Connect, but the confirmation read failed. Refresh Today to check it.",
-                        confirmed ? Ui.TEAL : Ui.AMBER);
+        if (saveOutcome != null) handleSaveOutcome(saveOutcome);
+        applyComposerBusy();
+    }
+
+    void handleEstimateOutcome(MealSession.EstimateOutcome estimateOutcome) {
+        applyComposerBusy();
+        renderEstimateSlot();
+        if (estimateOutcome.error != null) {
+            setFeedback(estimateOutcome.error, Ui.RED);
+        } else if (estimateOutcome.estimate != null) {
+            estimate = estimateOutcome.estimate;
+            reconciledEstimateId = "";
+            estimateOutdatedShown = false;
+            persistEstimate();
+            renderEstimateSlot();
+            setFeedback("Estimate ready. Check it before adding to Health Connect.", Ui.TEAL);
+            scrollTo(estimateSlot);
+        }
+    }
+
+    void handleSaveOutcome(MealSession.SaveOutcome saveOutcome) {
+        NutritionStore.SaveResult result = saveOutcome.result;
+        applyComposerBusy();
+        if (saveOutcome.auto && result.status != NutritionStore.SaveStatus.CONFIRMED) {
+            if (estimate != null && estimate.id.equals(saveOutcome.meal.id)) renderEstimateSlot();
+            return;
+        }
+        switch (result.status) {
+            case CONFIRMED -> {
                 boolean currentDraft = estimate != null && estimate.id.equals(saveOutcome.meal.id);
+                boolean keepComposer = currentDraft && (!estimate.sourceMatches(currentDescription(), photos)
+                        || app.photoImports().hasOutstandingImports());
+                String message = "Saved to Health Connect.";
                 if (currentDraft) {
                     estimate = null;
+                    reconciledEstimateId = "";
                     settings.clearSavedEstimate();
-                    clearComposer();
+                    if (!keepComposer) {
+                        clearComposer();
+                    } else if (!currentDescription().isEmpty() || !photos.isEmpty()) {
+                        message = "Saved to Health Connect. Your newer description and photos were kept.";
+                    }
                 } else if (estimate == null) {
                     settings.clearSavedEstimate();
                 }
+                setFeedback(message, Ui.TEAL);
                 try {
                     lastSaved = new JSONObject().put("name", saveOutcome.meal.name)
                             .put("kcal", saveOutcome.meal.kcal)
-                            .put("time", saveOutcome.result.time)
-                            .put("confirmed", confirmed);
+                            .put("time", result.time)
+                            .put("confirmed", true);
                 } catch (org.json.JSONException ignored) { }
                 renderEstimateSlot();
                 renderSavedSlot();
                 refreshDay();
             }
+            case UNCONFIRMED -> {
+                retryEstimateId = result.canRetry ? saveOutcome.meal.id : "";
+                setFeedback(result.message, Ui.AMBER);
+                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+                renderEstimateSlot();
+                refreshDay();
+            }
+            case CONFLICT -> {
+                setFeedback(result.message, Ui.RED);
+                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+                renderEstimateSlot();
+            }
+            case FAILED -> {
+                setFeedback(result.message, Ui.RED);
+                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+                renderEstimateSlot();
+            }
         }
-        applyComposerBusy();
     }
 
     private void renderEstimateSlot() {
         if (estimateSlot == null) return;
         estimateSlot.removeAllViews();
-        if (estimate == null) return;
+        if (estimate == null) {
+            estimateOutdatedShown = false;
+            return;
+        }
         boolean isSaving = saving();
         boolean isGenerating = generating();
+        String journalState = store.journalState(estimate.id);
+        boolean blocked = "pending".equals(journalState) || "conflict".equals(journalState) || "saved".equals(journalState);
+        boolean outdated = estimate.hasSource && !estimate.sourceMatches(currentDescription(), photos);
+        estimateOutdatedShown = outdated;
         LinearLayout card = Ui.section(this, estimateSlot, "Meal estimate",
                 "Check the values before adding this meal to Health Connect.");
 
@@ -668,7 +755,7 @@ public final class MainActivity extends Activity {
             estimate.mealType = index;
             persistEstimate();
         });
-        mealChips.setEnabled(!isSaving && !isGenerating);
+        mealChips.setEnabled(!isSaving && !isGenerating && !blocked);
         Ui.gap(this, card, 14);
 
         LinearLayout kcalRow = Ui.row(this);
@@ -699,15 +786,53 @@ public final class MainActivity extends Activity {
             Ui.text(this, card, estimate.assumptions, 12, Ui.MUTED, false);
         }
 
+        if (outdated) {
+            Ui.gap(this, card, 12);
+            Ui.note(this, card,
+                    "This estimate is for an earlier description or photo set. Estimate again to include your changes.",
+                    true);
+        }
+        if ("pending".equals(journalState)) {
+            Ui.gap(this, card, 12);
+            Ui.note(this, card,
+                    "The save for this estimate was not confirmed. The meal may already be in Health Connect. "
+                            + "Verify the save before trying again.",
+                    true);
+        } else if ("conflict".equals(journalState)) {
+            Ui.gap(this, card, 12);
+            Ui.note(this, card,
+                    "Health Connect has a record for this save with different values. Check Health Connect "
+                            + "or Today before logging this meal again.",
+                    true);
+        } else if ("saved".equals(journalState)) {
+            Ui.gap(this, card, 12);
+            Ui.note(this, card,
+                    "This estimate is already saved in Health Connect. Discard the draft or check Today.",
+                    false);
+        }
+
         Ui.gap(this, card, 12);
         Ui.note(this, card, "AI estimate. Check every value before adding to Health Connect.", true);
         Ui.gap(this, card, 6);
 
-        Button add = Ui.primary(this, card, isSaving ? "Adding to Health Connect\u2026" : "Add to Health Connect",
-                this::saveEstimate);
-        add.setEnabled(!isSaving && !isGenerating);
+        String addLabel;
+        if (isSaving) {
+            addLabel = "pending".equals(journalState) ? "Verifying save\u2026" : "Adding to Health Connect\u2026";
+        } else if ("pending".equals(journalState)) {
+            addLabel = "Verify save";
+        } else if ("saved".equals(journalState)) {
+            addLabel = "Saved to Health Connect";
+        } else {
+            addLabel = "Add to Health Connect";
+        }
+        Button add = Ui.primary(this, card, addLabel, this::saveEstimate);
+        if ("pending".equals(journalState) && estimate.id.equals(retryEstimateId)) {
+            Button retry = Ui.secondary(this, card, "Retry save", () -> submitEstimate(true));
+            retry.setEnabled(!isSaving && !isGenerating);
+        }
+        add.setEnabled(!isSaving && !isGenerating && (!blocked || "pending".equals(journalState)));
         Button edit = Ui.secondary(this, card, "Edit values", this::editEstimate);
-        edit.setEnabled(!isSaving && !isGenerating);
+        edit.setEnabled(!isSaving && !isGenerating && !blocked);
         Button discard = Ui.textButton(this, card, "Discard estimate", this::discardEstimate);
         discard.setEnabled(!isSaving);
         discard.setTextSize(14);
@@ -735,26 +860,43 @@ public final class MainActivity extends Activity {
     }
 
     private void saveEstimate() {
+        submitEstimate(false);
+    }
+
+    private void submitEstimate(boolean retry) {
         if (saving() || estimate == null) return;
         if (generating()) {
             setFeedback("Let the new estimate finish, then review it before saving.", Ui.AMBER);
             return;
         }
-        if (!store.allowed(NutritionStore.READ) || !store.allowed(NutritionStore.WRITE)) {
-            setFeedback("Allow nutrition access before adding a meal.", Ui.AMBER);
+        String journalState = store.journalState(estimate.id);
+        if ("saved".equals(journalState)) {
+            setFeedback("This meal is already saved in Health Connect. Check Today or discard the draft.", Ui.AMBER);
+            return;
+        }
+        if ("conflict".equals(journalState)) {
+            setFeedback("Health Connect has a different record for this save. Check Health Connect or Today before trying again.", Ui.RED);
+            return;
+        }
+        boolean pending = "pending".equals(journalState);
+        if (retry && (!pending || !estimate.id.equals(retryEstimateId))) return;
+        boolean verify = pending && !retry;
+        if (!store.allowed(NutritionStore.READ) || (!verify && !store.allowed(NutritionStore.WRITE))) {
+            setFeedback("Allow nutrition access to continue.", Ui.AMBER);
             requestNutritionAccess();
             return;
         }
-        if (!session.startSave(estimate)) return;
+        retryEstimateId = "";
+        if (!(verify ? session.startVerify(estimate, false) : session.startSave(estimate))) return;
         renderEstimateSlot();
         applyComposerBusy();
-        setFeedback("Adding to Health Connect\u2026", Ui.MUTED);
+        setFeedback(verify ? "Checking the earlier save in Health Connect\u2026" : "Adding to Health Connect\u2026", Ui.MUTED);
     }
 
     private void discardEstimate() {
         if (saving() || estimate == null) return;
         String state = store.journalState(estimate.id);
-        if ("saved".equals(state) || "pending".equals(state)) {
+        if ("saved".equals(state) || "pending".equals(state) || "conflict".equals(state)) {
             confirmUncertainDiscard(state);
             return;
         }
@@ -763,12 +905,19 @@ public final class MainActivity extends Activity {
 
     private void confirmUncertainDiscard(String state) {
         boolean alreadySaved = "saved".equals(state);
+        boolean conflict = "conflict".equals(state);
+        String message;
+        if (alreadySaved) {
+            message = "This meal was already saved to Health Connect. Check Today before logging it again.\n\nDiscard this draft?";
+        } else if (conflict) {
+            message = "Health Connect has a record for this save with different values. Check Today before logging it again.\n\nDiscard this draft?";
+        } else {
+            message = "The meal may already be in Health Connect because the save could not be confirmed. "
+                    + "Check Today before logging it again.\n\nDiscard this draft?";
+        }
         AlertDialog dialog = Ui.dialog(this)
-                .setTitle(alreadySaved ? "Already in Health Connect" : "Save not confirmed")
-                .setMessage(alreadySaved
-                        ? "This meal was already saved to Health Connect. Check Today before logging it again.\n\nDiscard this draft?"
-                        : "The meal may already be in Health Connect because the save could not be confirmed. "
-                                + "Check Today before logging it again.\n\nDiscard this draft?")
+                .setTitle(alreadySaved ? "Already in Health Connect" : conflict ? "Save needs attention" : "Save not confirmed")
+                .setMessage(message)
                 .setNegativeButton("Cancel", null)
                 .setNeutralButton("Check Today", (d, w) -> {
                     refreshDay();
@@ -783,6 +932,7 @@ public final class MainActivity extends Activity {
     private void discardEstimateNow(boolean keepJournal) {
         if (estimate != null && !keepJournal) store.forget(estimate.id);
         estimate = null;
+        reconciledEstimateId = "";
         settings.clearSavedEstimate();
         renderEstimateSlot();
         setFeedback(keepJournal
@@ -793,6 +943,7 @@ public final class MainActivity extends Activity {
 
     private void editEstimate() {
         if (estimate == null || saving() || generating()) return;
+        if (!"none".equals(store.journalState(estimate.id))) return;
         LinearLayout form = Ui.column(this);
         form.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), Ui.dp(this, 4));
         Ui.text(this, form, "Values are for the entire portion. Leave an unknown nutrient blank.", 12, Ui.MUTED, false);
@@ -824,6 +975,9 @@ public final class MainActivity extends Activity {
                         parseOptional(carbs.getText().toString()), parseOptional(protein.getText().toString()),
                         parseOptional(fat.getText().toString()), parseOptional(sugar.getText().toString()),
                         parseOptional(fiber.getText().toString()), estimate.assumptions);
+                if (estimate.hasSource) {
+                    edited.attachSource(estimate.sourceDescription, estimate.sourcePhotos);
+                }
                 estimate = edited;
                 persistEstimate();
                 dialog.dismiss();
@@ -1202,9 +1356,12 @@ public final class MainActivity extends Activity {
     @Override public void onResume() {
         super.onResume();
         visible = true;
+        chatGpt.onResume();
         chatGpt.connection.setForeground(true);
         session.addListener(sessionListener);
+        app.photoImports().addListener(photoListener);
         syncSession();
+        syncPhotoImports();
         boolean read = store.allowed(NutritionStore.READ);
         boolean write = store.allowed(NutritionStore.WRITE);
         if (read != permissionRead || write != permissionWrite) {
@@ -1215,6 +1372,7 @@ public final class MainActivity extends Activity {
                 return;
             }
         }
+        reconcilePendingSave();
         if (currentTab == 0) {
             renderSessionNote();
             renderPermissionSlot();
@@ -1222,15 +1380,32 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Silently checks an unresolved save once per activity so restart never leaves it stuck. */
+    private void reconcilePendingSave() {
+        if (estimate == null || store == null || session == null) return;
+        if (saving() || generating()) return;
+        if (!"pending".equals(store.journalState(estimate.id))) return;
+        if (estimate.id.equals(reconciledEstimateId)) return;
+        if (!store.available() || !store.allowed(NutritionStore.READ)) return;
+        if (session.startVerify(estimate, true)) {
+            reconciledEstimateId = estimate.id;
+            renderEstimateSlot();
+        }
+    }
+
     @Override public void onPause() {
         visible = false;
         session.removeListener(sessionListener);
+        app.photoImports().removeListener(photoListener);
+        chatGpt.onPause();
         chatGpt.connection.setForeground(false);
         super.onPause();
     }
 
     @Override public void onDestroy() {
         session.removeListener(sessionListener);
+        app.photoImports().removeListener(photoListener);
+        chatGpt.onPause();
         super.onDestroy();
     }
 
@@ -1244,6 +1419,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("tab", currentTab);
+        state.putInt("composerRevision", composerRevision);
         state.putString("description", descriptionInput == null ? mealDescription : descriptionInput.getText().toString());
         state.putString("capturePath", capturePath);
         state.putStringArrayList("photos", new ArrayList<>(photos));
